@@ -13,11 +13,15 @@ type HTTPDelivery struct {
 	client *http.Client
 }
 
-func NewHTTPDelivery(client *http.Client) *HTTPDelivery {
-	if client == nil {
-		client = http.DefaultClient
+// NewHTTPDelivery creates an HTTP delivery instance with SSRF protection.
+func NewHTTPDelivery() *HTTPDelivery {
+	return &HTTPDelivery{
+		client: newSecureHTTPClient(),
 	}
+}
 
+// newHTTPDeliveryWithClient allows tests to inject a custom HTTP client.
+func newHTTPDeliveryWithClient(client *http.Client) *HTTPDelivery {
 	return &HTTPDelivery{
 		client: client,
 	}

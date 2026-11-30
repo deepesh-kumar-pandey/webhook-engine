@@ -26,11 +26,15 @@ func NewJobRepository(db *databasepkg.SQLite) *JobRepository {
 }
 
 func (r *JobRepository) Create(ctx context.Context, job *jobpkg.Job) error {
+	if job == nil {
+		return fmt.Errorf("job cannot be nil")
+	}
+
 	if err := job.Validate(); err != nil {
 		return fmt.Errorf("invalid job: %w", err)
 	}
 
-	_, err := r.db.WriteDB.ExecContext(
+	result, err := r.db.WriteDB.ExecContext(
 		ctx,
 		`INSERT INTO jobs (
 			id,
@@ -45,7 +49,8 @@ func (r *JobRepository) Create(ctx context.Context, job *jobpkg.Job) error {
 			last_error,
 			created_at,
 			updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(idempotency_key) DO NOTHING`,
 		job.ID,
 		job.TargetURL,
 		job.Payload,
@@ -59,9 +64,21 @@ func (r *JobRepository) Create(ctx context.Context, job *jobpkg.Job) error {
 		job.CreatedAt.UnixMilli(),
 		job.UpdatedAt.UnixMilli(),
 	)
-
 	if err != nil {
 		return fmt.Errorf("failed to create job: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to check created job: %w", err)
+	}
+
+	if rowsAffected == 0 {
+		return fmt.Errorf(
+			"%w: %s",
+			repositorypkg.ErrDuplicateIdempotencyKey,
+			job.IdempotencyKey,
+		)
 	}
 
 	return nil
@@ -107,7 +124,6 @@ func (r *JobRepository) GetByID(ctx context.Context, id string) (*jobpkg.Job, er
 		&createdAt,
 		&updatedAt,
 	)
-
 	if err != nil {
 		return nil, fmt.Errorf("failed to get job by ID: %w", err)
 	}
@@ -164,7 +180,6 @@ func (r *JobRepository) GetByIdempotencyKey(ctx context.Context, key string) (*j
 		&createdAt,
 		&updatedAt,
 	)
-
 	if err != nil {
 		return nil, fmt.Errorf("failed to get job by idempotency key: %w", err)
 	}
@@ -179,6 +194,91 @@ func (r *JobRepository) GetByIdempotencyKey(ctx context.Context, key string) (*j
 	}
 
 	return &job, nil
+}
+
+func (r *JobRepository) List(
+	ctx context.Context,
+	limit int,
+	offset int,
+) ([]*jobpkg.Job, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("limit must be greater than zero")
+	}
+
+	if offset < 0 {
+		return nil, fmt.Errorf("offset cannot be negative")
+	}
+
+	rows, err := r.db.ReadDB.QueryContext(
+		ctx,
+		`SELECT
+			id,
+			target_url,
+			payload,
+			idempotency_key,
+			status,
+			attempts,
+			max_attempts,
+			next_attempt_at,
+			locked_until,
+			last_error,
+			created_at,
+			updated_at
+		FROM jobs
+		ORDER BY created_at DESC, id DESC
+		LIMIT ? OFFSET ?`,
+		limit,
+		offset,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list jobs: %w", err)
+	}
+	defer rows.Close()
+
+	jobs := make([]*jobpkg.Job, 0, limit)
+
+	for rows.Next() {
+		var job jobpkg.Job
+
+		var nextAttemptAt int64
+		var lockedUntil sql.NullInt64
+		var createdAt int64
+		var updatedAt int64
+
+		if err := rows.Scan(
+			&job.ID,
+			&job.TargetURL,
+			&job.Payload,
+			&job.IdempotencyKey,
+			&job.Status,
+			&job.Attempts,
+			&job.MaxAttempts,
+			&nextAttemptAt,
+			&lockedUntil,
+			&job.LastError,
+			&createdAt,
+			&updatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("failed to scan job: %w", err)
+		}
+
+		job.NextAttemptAt = time.UnixMilli(nextAttemptAt)
+		job.CreatedAt = time.UnixMilli(createdAt)
+		job.UpdatedAt = time.UnixMilli(updatedAt)
+
+		if lockedUntil.Valid {
+			lockedTime := time.UnixMilli(lockedUntil.Int64)
+			job.LockedUntil = &lockedTime
+		}
+
+		jobs = append(jobs, &job)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate jobs: %w", err)
+	}
+
+	return jobs, nil
 }
 
 func (r *JobRepository) Claim(ctx context.Context, limit int) ([]*jobpkg.Job, error) {
@@ -246,7 +346,7 @@ func (r *JobRepository) Claim(ctx context.Context, limit int) ([]*jobpkg.Job, er
 		var createdAt int64
 		var updatedAt int64
 
-		err := rows.Scan(
+		if err := rows.Scan(
 			&job.ID,
 			&job.TargetURL,
 			&job.Payload,
@@ -259,8 +359,7 @@ func (r *JobRepository) Claim(ctx context.Context, limit int) ([]*jobpkg.Job, er
 			&job.LastError,
 			&createdAt,
 			&updatedAt,
-		)
-		if err != nil {
+		); err != nil {
 			return nil, fmt.Errorf("failed to scan claimed job: %w", err)
 		}
 
@@ -327,7 +426,7 @@ func (r *JobRepository) Update(ctx context.Context, job *jobpkg.Job) error {
 	}
 
 	if rowsAffected == 0 {
-		return sql.ErrNoRows
+		return fmt.Errorf("job %q not found: %w", job.ID, sql.ErrNoRows)
 	}
 
 	return nil

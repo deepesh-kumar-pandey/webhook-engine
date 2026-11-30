@@ -12,6 +12,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+var openDatabase = sql.Open
+
 type SQLite struct {
 	ReadDB  *sql.DB
 	WriteDB *sql.DB
@@ -40,50 +42,97 @@ func NewSQLite(ctx context.Context, cfg Config) (*SQLite, error) {
 
 	writeDSN := buildDSN(cfg, "rwc")
 
-	writeDB, err := sql.Open("sqlite", writeDSN)
+	writeDB, err := openDatabase("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open write database: %w", err)
 	}
 
 	if err := configureDB(writeDB, cfg.MaxWriteConnections); err != nil {
-		writeDB.Close()
-		return nil, fmt.Errorf("failed to configure write database: %w", err)
+		return nil, initializationError(
+			"failed to configure write database",
+			err,
+			writeDB,
+		)
 	}
 
 	if err := writeDB.PingContext(ctx); err != nil {
-		writeDB.Close()
-		return nil, fmt.Errorf("failed to ping write database: %w", err)
+		return nil, initializationError(
+			"failed to ping write database",
+			err,
+			writeDB,
+		)
 	}
 
 	if _, err := writeDB.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
-		writeDB.Close()
-		return nil, fmt.Errorf("failed to enable WAL mode: %w", err)
+		return nil, initializationError(
+			"failed to enable WAL mode",
+			err,
+			writeDB,
+		)
 	}
 
 	readDSN := buildDSN(cfg, "ro")
 
-	readDB, err := sql.Open("sqlite", readDSN)
+	readDB, err := openDatabase("sqlite", readDSN)
 	if err != nil {
-		writeDB.Close()
-		return nil, fmt.Errorf("failed to open read database: %w", err)
+		return nil, initializationError(
+			"failed to open read database",
+			err,
+			writeDB,
+		)
 	}
 
 	if err := configureDB(readDB, cfg.MaxReadConnections); err != nil {
-		readDB.Close()
-		writeDB.Close()
-		return nil, fmt.Errorf("failed to configure read database: %w", err)
+		return nil, initializationError(
+			"failed to configure read database",
+			err,
+			readDB,
+			writeDB,
+		)
 	}
 
 	if err := readDB.PingContext(ctx); err != nil {
-		readDB.Close()
-		writeDB.Close()
-		return nil, fmt.Errorf("failed to ping read database: %w", err)
+		return nil, initializationError(
+			"failed to ping read database",
+			err,
+			readDB,
+			writeDB,
+		)
 	}
 
 	return &SQLite{
 		ReadDB:  readDB,
 		WriteDB: writeDB,
 	}, nil
+}
+
+func initializationError(
+	message string,
+	cause error,
+	databases ...*sql.DB,
+) error {
+	errs := []error{
+		fmt.Errorf("%s: %w", message, cause),
+	}
+
+	for i, db := range databases {
+		if db == nil {
+			continue
+		}
+
+		if err := db.Close(); err != nil {
+			name := "database"
+			if i == 0 {
+				name = "first database"
+			} else {
+				name = "second database"
+			}
+
+			errs = append(errs, fmt.Errorf("failed to close %s: %w", name, err))
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 func buildDSN(cfg Config, mode string) string {

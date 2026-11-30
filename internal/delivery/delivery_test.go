@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	jobpkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/job"
 )
@@ -41,7 +42,7 @@ func TestDeliverSuccess(t *testing.T) {
 	defer server.Close()
 
 	client := server.Client()
-	delivery := NewHTTPDelivery(client)
+	delivery := newHTTPDeliveryWithClient(client)
 
 	job := &jobpkg.Job{
 		TargetURL:      server.URL,
@@ -61,7 +62,7 @@ func TestDeliverFailure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	delivery := NewHTTPDelivery(server.Client())
+	delivery := newHTTPDeliveryWithClient(server.Client())
 
 	job := &jobpkg.Job{
 		TargetURL:      server.URL,
@@ -83,7 +84,7 @@ func TestDeliverNetworkError(t *testing.T) {
 	serverURL := server.URL
 	server.Close()
 
-	delivery := NewHTTPDelivery(http.DefaultClient)
+	delivery := newHTTPDeliveryWithClient(http.DefaultClient)
 
 	job := &jobpkg.Job{
 		TargetURL:      serverURL,
@@ -98,7 +99,7 @@ func TestDeliverNetworkError(t *testing.T) {
 }
 
 func TestDeliverInvalidURL(t *testing.T) {
-	delivery := NewHTTPDelivery(http.DefaultClient)
+	delivery := newHTTPDeliveryWithClient(http.DefaultClient)
 
 	job := &jobpkg.Job{
 		TargetURL:      ":invalid-url",
@@ -112,10 +113,35 @@ func TestDeliverInvalidURL(t *testing.T) {
 	}
 }
 
-func TestNewHTTPDeliveryNilClient(t *testing.T) {
-	delivery := NewHTTPDelivery(nil)
+func TestNewHTTPDelivery(t *testing.T) {
+	delivery := NewHTTPDelivery()
 
 	if delivery.client == nil {
-		t.Fatal("expected default HTTP client, got nil")
+		t.Fatal("expected secure HTTP client, got nil")
+	}
+
+	if delivery.client.Timeout == 0 {
+		t.Fatal("expected HTTP client timeout to be configured")
+	}
+
+	transport, ok := delivery.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("expected SSRF-safe HTTP transport")
+	}
+
+	if transport.DialContext == nil {
+		t.Fatal("expected SSRF-safe dialer to be configured")
+	}
+}
+
+func TestNewHTTPDeliveryWithClient(t *testing.T) {
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+	}
+
+	delivery := newHTTPDeliveryWithClient(client)
+
+	if delivery.client != client {
+		t.Fatal("expected injected HTTP client to be retained")
 	}
 }

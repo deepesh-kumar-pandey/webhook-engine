@@ -11,11 +11,14 @@ import (
 )
 
 type mockJobRepository struct {
-	jobs       []*jobpkg.Job
-	updatedJob *jobpkg.Job
-	claimErr   error
-	updateErr  error
-	claimLimit int
+	jobs        []*jobpkg.Job
+	updatedJob  *jobpkg.Job
+	claimErr    error
+	claimErrors []error
+	updateErr   error
+	claimLimit  int
+	claimCalls  int
+	onClaim     func(int)
 }
 
 func (m *mockJobRepository) Claim(
@@ -23,6 +26,17 @@ func (m *mockJobRepository) Claim(
 	limit int,
 ) ([]*jobpkg.Job, error) {
 	m.claimLimit = limit
+	m.claimCalls++
+
+	if m.onClaim != nil {
+		m.onClaim(m.claimCalls)
+	}
+
+	if m.claimCalls <= len(m.claimErrors) {
+		if m.claimErrors[m.claimCalls-1] != nil {
+			return nil, m.claimErrors[m.claimCalls-1]
+		}
+	}
 
 	if m.claimErr != nil {
 		return nil, m.claimErr
@@ -287,5 +301,88 @@ func TestProcessBatchNilJob(t *testing.T) {
 
 	if processed != 0 {
 		t.Fatalf("expected 0 processed jobs, got %d", processed)
+	}
+}
+
+func TestRunStopsWhenContextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repository := &mockJobRepository{
+		onClaim: func(calls int) {
+			if calls == 1 {
+				cancel()
+			}
+		},
+	}
+
+	worker := NewWorker(repository, &mockDelivery{})
+
+	err := worker.Run(ctx, 5, time.Hour)
+
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	if repository.claimCalls != 1 {
+		t.Fatalf("expected 1 claim call, got %d", repository.claimCalls)
+	}
+}
+
+func TestRunContinuesAfterBatchError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repository := &mockJobRepository{
+		claimErrors: []error{
+			errors.New("temporary database error"),
+		},
+		onClaim: func(calls int) {
+			if calls == 2 {
+				cancel()
+			}
+		},
+	}
+
+	worker := NewWorker(repository, &mockDelivery{})
+
+	err := worker.Run(ctx, 5, time.Millisecond)
+
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	if repository.claimCalls != 2 {
+		t.Fatalf("expected 2 claim calls, got %d", repository.claimCalls)
+	}
+}
+
+func TestRunInvalidBatchSize(t *testing.T) {
+	ctx := context.Background()
+
+	worker := NewWorker(
+		&mockJobRepository{},
+		&mockDelivery{},
+	)
+
+	err := worker.Run(ctx, 0, time.Second)
+
+	if err == nil {
+		t.Fatal("expected an error for invalid batch size")
+	}
+}
+
+func TestRunInvalidPollInterval(t *testing.T) {
+	ctx := context.Background()
+
+	worker := NewWorker(
+		&mockJobRepository{},
+		&mockDelivery{},
+	)
+
+	err := worker.Run(ctx, 5, 0)
+
+	if err == nil {
+		t.Fatal("expected an error for invalid poll interval")
 	}
 }

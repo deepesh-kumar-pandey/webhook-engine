@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	databasepkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/database"
 	jobpkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/job"
+	repositorypkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/repository"
 )
 
 func TestCreate(t *testing.T) {
@@ -131,8 +133,11 @@ func TestCreate(t *testing.T) {
 			}
 
 			if testCase.name == "duplicate idempotency key" &&
-				!strings.Contains(strings.ToLower(err.Error()), "unique") {
-				t.Fatalf("expected unique constraint error, got: %v", err)
+				!errors.Is(err, repositorypkg.ErrDuplicateIdempotencyKey) {
+				t.Fatalf(
+					"expected ErrDuplicateIdempotencyKey, got: %v",
+					err,
+				)
 			}
 		})
 	}
@@ -980,6 +985,279 @@ func TestClaimDatabaseErrors(t *testing.T) {
 			testCase.setupMock(mock)
 
 			_, err = repository.Claim(ctx, 1)
+
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+
+			if !strings.Contains(err.Error(), testCase.expectedError) {
+				t.Fatalf(
+					"expected error containing %q, got %q",
+					testCase.expectedError,
+					err.Error(),
+				)
+			}
+
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("unfulfilled mock expectations: %v", err)
+			}
+		})
+	}
+}
+
+func TestList(t *testing.T) {
+	ctx := context.Background()
+
+	db, err := databasepkg.NewSQLite(ctx, databasepkg.Config{
+		Path:                filepath.Join(t.TempDir(), "test.db"),
+		MaxReadConnections:  4,
+		MaxWriteConnections: 1,
+		BusyTimeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("failed to create database: %v", err)
+	}
+	defer db.Close()
+
+	_, err = db.WriteDB.ExecContext(ctx, `
+		CREATE TABLE jobs (
+			id TEXT PRIMARY KEY NOT NULL,
+			target_url TEXT NOT NULL,
+			payload BLOB NOT NULL,
+			idempotency_key TEXT NOT NULL UNIQUE,
+			status TEXT NOT NULL DEFAULT 'pending'
+				CHECK (status IN ('pending', 'processing', 'succeeded', 'dead_letter')),
+			attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+			max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
+			next_attempt_at INTEGER NOT NULL,
+			locked_until INTEGER,
+			last_error TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			CHECK (attempts <= max_attempts)
+		)
+	`)
+	if err != nil {
+		t.Fatalf("failed to create jobs table: %v", err)
+	}
+
+	repo := NewJobRepository(db)
+	now := time.Now().Truncate(time.Millisecond)
+
+	for i := 1; i <= 3; i++ {
+		testJob := &jobpkg.Job{
+			ID:             fmt.Sprintf("job-%d", i),
+			TargetURL:      "https://example.com/webhook",
+			Payload:        []byte(`{"event":"test"}`),
+			IdempotencyKey: fmt.Sprintf("key-%d", i),
+			Status:         jobpkg.StatusPending,
+			Attempts:       0,
+			MaxAttempts:    5,
+			NextAttemptAt:  now,
+			CreatedAt:      now.Add(time.Duration(i) * time.Second),
+			UpdatedAt:      now,
+		}
+
+		if err := repo.Create(ctx, testJob); err != nil {
+			t.Fatalf("failed to create test job: %v", err)
+		}
+	}
+
+	lockedUntil := now.Add(time.Minute)
+
+	_, err = db.WriteDB.ExecContext(
+		ctx,
+		"UPDATE jobs SET locked_until = ? WHERE id = ?",
+		lockedUntil.UnixMilli(),
+		"job-1",
+	)
+	if err != nil {
+		t.Fatalf("failed to update locked_until: %v", err)
+	}
+
+	testCases := []struct {
+		name          string
+		limit         int
+		offset        int
+		expectedCount int
+		wantErr       bool
+	}{
+		{
+			name:          "successful listing",
+			limit:         10,
+			offset:        0,
+			expectedCount: 3,
+		},
+		{
+			name:          "pagination",
+			limit:         1,
+			offset:        1,
+			expectedCount: 1,
+		},
+		{
+			name:          "empty results",
+			limit:         10,
+			offset:        10,
+			expectedCount: 0,
+		},
+		{
+			name:    "invalid limit",
+			limit:   0,
+			offset:  0,
+			wantErr: true,
+		},
+		{
+			name:    "negative offset",
+			limit:   10,
+			offset:  -1,
+			wantErr: true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got, err := repo.List(ctx, testCase.limit, testCase.offset)
+
+			if testCase.wantErr {
+				if err == nil {
+					t.Fatal("expected an error, got nil")
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(got) != testCase.expectedCount {
+				t.Fatalf("expected %d jobs, got %d",
+					testCase.expectedCount, len(got))
+			}
+
+			if testCase.name == "successful listing" {
+				if got[0].ID != "job-3" {
+					t.Errorf("expected newest job first (job-3), got %q",
+						got[0].ID)
+				}
+
+				if got[2].LockedUntil == nil {
+					t.Fatal("expected LockedUntil to be non-nil")
+				}
+
+				if !got[2].LockedUntil.Equal(lockedUntil) {
+					t.Errorf("expected LockedUntil %v, got %v",
+						lockedUntil, *got[2].LockedUntil)
+				}
+			}
+
+			if testCase.name == "pagination" {
+				if got[0].ID != "job-2" {
+					t.Errorf("expected job-2, got %q", got[0].ID)
+				}
+			}
+		})
+	}
+}
+
+func TestListDatabaseErrors(t *testing.T) {
+	ctx := context.Background()
+
+	columns := []string{
+		"id",
+		"target_url",
+		"payload",
+		"idempotency_key",
+		"status",
+		"attempts",
+		"max_attempts",
+		"next_attempt_at",
+		"locked_until",
+		"last_error",
+		"created_at",
+		"updated_at",
+	}
+
+	testCases := []struct {
+		name          string
+		setupMock     func(sqlmock.Sqlmock)
+		expectedError string
+	}{
+		{
+			name: "list query error",
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT").
+					WillReturnError(errors.New("database query failure"))
+			},
+			expectedError: "failed to list jobs",
+		},
+		{
+			name: "scan job error",
+			setupMock: func(mock sqlmock.Sqlmock) {
+				rows := sqlmock.NewRows(columns).
+					AddRow(
+						"job-1",
+						"https://example.com/webhook",
+						[]byte(`{"event":"test"}`),
+						"key-1",
+						"pending",
+						"invalid-attempts",
+						3,
+						time.Now().UnixMilli(),
+						nil,
+						"",
+						time.Now().UnixMilli(),
+						time.Now().UnixMilli(),
+					)
+
+				mock.ExpectQuery("SELECT").
+					WillReturnRows(rows)
+			},
+			expectedError: "failed to scan job",
+		},
+		{
+			name: "iterate jobs error",
+			setupMock: func(mock sqlmock.Sqlmock) {
+				rows := sqlmock.NewRows(columns).
+					AddRow(
+						"job-1",
+						"https://example.com/webhook",
+						[]byte(`{"event":"test"}`),
+						"key-1",
+						"pending",
+						1,
+						3,
+						time.Now().UnixMilli(),
+						nil,
+						"",
+						time.Now().UnixMilli(),
+						time.Now().UnixMilli(),
+					).
+					RowError(0, errors.New("row iteration failure"))
+
+				mock.ExpectQuery("SELECT").
+					WillReturnRows(rows)
+			},
+			expectedError: "failed to iterate jobs",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			mockDB, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatalf("failed to create sqlmock database: %v", err)
+			}
+			defer mockDB.Close()
+
+			database := &databasepkg.SQLite{
+				ReadDB: mockDB,
+			}
+
+			repository := NewJobRepository(database)
+
+			testCase.setupMock(mock)
+
+			_, err = repository.List(ctx, 10, 0)
 
 			if err == nil {
 				t.Fatal("expected an error, got nil")
