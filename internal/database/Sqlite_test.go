@@ -279,10 +279,6 @@ func TestBuildDSNMinimumBusyTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := parsedURL.Query().Get("_pragma"); got == "" {
-		t.Fatal("expected pragmas in DSN")
-	}
-
 	found := false
 	for _, pragma := range parsedURL.Query()["_pragma"] {
 		if pragma == "busy_timeout(1)" {
@@ -293,6 +289,28 @@ func TestBuildDSNMinimumBusyTimeout(t *testing.T) {
 
 	if !found {
 		t.Fatalf("expected busy_timeout(1), got %v", parsedURL.Query()["_pragma"])
+	}
+}
+
+func TestBuildDSNAbsolutePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+
+	cfg := Config{
+		Path:                path,
+		MaxReadConnections:  4,
+		MaxWriteConnections: 1,
+		BusyTimeout:         5 * time.Second,
+	}
+
+	dsn := buildDSN(cfg, "rwc")
+
+	parsedURL, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if parsedURL.Path != path {
+		t.Fatalf("expected path %q, got %q", path, parsedURL.Path)
 	}
 }
 
@@ -401,6 +419,65 @@ func TestNewSQLiteInvalidPath(t *testing.T) {
 	}
 }
 
+func TestNewSQLiteOpenWriteDatabaseError(t *testing.T) {
+	originalOpen := openDatabase
+	expectedErr := errors.New("simulated write database error")
+
+	openDatabase = func(driverName, dataSourceName string) (*sql.DB, error) {
+		return nil, expectedErr
+	}
+
+	t.Cleanup(func() {
+		openDatabase = originalOpen
+	})
+
+	cfg := Config{
+		Path:                filepath.Join(t.TempDir(), "test.db"),
+		MaxReadConnections:  4,
+		MaxWriteConnections: 1,
+		BusyTimeout:         5 * time.Second,
+	}
+
+	_, err := NewSQLite(context.Background(), cfg)
+
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected original error, got %v", err)
+	}
+}
+
+func TestNewSQLiteOpenReadDatabaseError(t *testing.T) {
+	originalOpen := openDatabase
+	expectedErr := errors.New("simulated read database error")
+	openCount := 0
+
+	openDatabase = func(driverName, dataSourceName string) (*sql.DB, error) {
+		openCount++
+
+		if openCount == 2 {
+			return nil, expectedErr
+		}
+
+		return originalOpen(driverName, dataSourceName)
+	}
+
+	t.Cleanup(func() {
+		openDatabase = originalOpen
+	})
+
+	cfg := Config{
+		Path:                filepath.Join(t.TempDir(), "test.db"),
+		MaxReadConnections:  4,
+		MaxWriteConnections: 1,
+		BusyTimeout:         5 * time.Second,
+	}
+
+	_, err := NewSQLite(context.Background(), cfg)
+
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected original error, got %v", err)
+	}
+}
+
 func TestNewSQLiteInvalidConfig(t *testing.T) {
 	validConfig := Config{
 		Path:                filepath.Join(t.TempDir(), "test.db"),
@@ -423,10 +500,28 @@ func TestNewSQLiteInvalidConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "whitespace database path",
+			config: Config{
+				Path:                "   ",
+				MaxReadConnections:  4,
+				MaxWriteConnections: 1,
+				BusyTimeout:         5 * time.Second,
+			},
+		},
+		{
 			name: "zero read connections",
 			config: Config{
 				Path:                validConfig.Path,
 				MaxReadConnections:  0,
+				MaxWriteConnections: 1,
+				BusyTimeout:         5 * time.Second,
+			},
+		},
+		{
+			name: "negative read connections",
+			config: Config{
+				Path:                validConfig.Path,
+				MaxReadConnections:  -1,
 				MaxWriteConnections: 1,
 				BusyTimeout:         5 * time.Second,
 			},
@@ -441,12 +536,30 @@ func TestNewSQLiteInvalidConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "negative write connections",
+			config: Config{
+				Path:                validConfig.Path,
+				MaxReadConnections:  4,
+				MaxWriteConnections: -1,
+				BusyTimeout:         5 * time.Second,
+			},
+		},
+		{
 			name: "zero busy timeout",
 			config: Config{
 				Path:                validConfig.Path,
 				MaxReadConnections:  4,
 				MaxWriteConnections: 1,
 				BusyTimeout:         0,
+			},
+		},
+		{
+			name: "negative busy timeout",
+			config: Config{
+				Path:                validConfig.Path,
+				MaxReadConnections:  4,
+				MaxWriteConnections: 1,
+				BusyTimeout:         -1 * time.Second,
 			},
 		},
 	}
