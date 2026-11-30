@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"fmt"
+	"log"
 	"time"
 
 	jobpkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/job"
@@ -55,6 +56,13 @@ func (w *Worker) processJob(ctx context.Context, job *jobpkg.Job) error {
 
 	job.Attempts++
 
+	log.Printf(
+		"processing job %s (attempt %d/%d)",
+		job.ID,
+		job.Attempts,
+		job.MaxAttempts,
+	)
+
 	err := w.delivery.Deliver(ctx, job)
 	now := time.Now()
 
@@ -62,15 +70,29 @@ func (w *Worker) processJob(ctx context.Context, job *jobpkg.Job) error {
 		job.Status = jobpkg.StatusSucceeded
 		job.LockedUntil = nil
 		job.LastError = ""
+
+		log.Printf("job %s delivered successfully", job.ID)
 	} else {
 		job.LastError = err.Error()
 		job.LockedUntil = nil
 
 		if job.Attempts >= job.MaxAttempts {
 			job.Status = jobpkg.StatusDeadLetter
+
+			log.Printf(
+				"job %s moved to dead-letter queue: %v",
+				job.ID,
+				err,
+			)
 		} else {
 			job.Status = jobpkg.StatusPending
 			job.NextAttemptAt = now.Add(calculateRetryDelay(job.Attempts))
+
+			log.Printf(
+				"job %s delivery failed; scheduled for retry: %v",
+				job.ID,
+				err,
+			)
 		}
 	}
 
@@ -81,4 +103,42 @@ func (w *Worker) processJob(ctx context.Context, job *jobpkg.Job) error {
 	}
 
 	return nil
+}
+
+func (w *Worker) Run(
+	ctx context.Context,
+	batchSize int,
+	pollInterval time.Duration,
+) error {
+	if ctx == nil {
+		return fmt.Errorf("context cannot be nil")
+	}
+
+	if batchSize <= 0 {
+		return fmt.Errorf("batch size must be greater than zero")
+	}
+
+	if pollInterval <= 0 {
+		return fmt.Errorf("poll interval must be greater than zero")
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		_, err := w.ProcessBatch(ctx, batchSize)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+
+			log.Printf("worker failed to process batch: %v", err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
 }
