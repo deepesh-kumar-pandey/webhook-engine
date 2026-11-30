@@ -26,5 +26,6 @@ func calculateRetryDelay(attempt int) time.Duration {
 		delay *= 2
 	}
 
+	// #nosec G404 -- Retry jitter does not require cryptographically secure randomness.
 	return time.Duration(rand.Int63n(int64(delay) + 1))
 }
