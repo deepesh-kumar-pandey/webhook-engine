@@ -259,37 +259,7 @@ The API persists the job before acknowledging successful ingestion.
 
 ### 4.3 Background processing flow
 
-```mermaid
-flowchart TD
-    Start[Worker starts]
-    Wait[Wait for polling interval]
-    Claim[Claim eligible jobs]
-    Check{Jobs available?}
-    Process[Process claimed jobs]
-    Deliver[Send HTTP request]
-    Success{Delivery successful?}
-    MarkSuccess[Mark job succeeded]
-    Retry{Attempts remaining?}
-    Backoff[Calculate retry delay]
-    Schedule[Schedule next attempt]
-    Dead[Move job to dead-letter queue]
-
-    Start --> Wait
-    Wait --> Claim
-    Claim --> Check
-    Check -->|No| Wait
-    Check -->|Yes| Process
-    Process --> Deliver
-    Deliver --> Success
-    Success -->|Yes| MarkSuccess
-    Success -->|No| Retry
-    Retry -->|Yes| Backoff
-    Backoff --> Schedule
-    Schedule --> Wait
-    Retry -->|No| Dead
-    MarkSuccess --> Wait
-    Dead --> Wait
-```
+![Webhook delivery lifecycle: request validation, SQLite persistence, background delivery, retry scheduling, and dead-letter handling](docs/images/application-flow.svg)
 
 Workers claim jobs that are eligible for processing.
 
@@ -310,7 +280,7 @@ The HTTP server uses a bounded shutdown timeout of 10 seconds. The worker observ
 <details>
 <summary>Expand Project Structure</summary>
 
-webhook-engine
+```text
 .
 ├── cmd
 │   └── server
