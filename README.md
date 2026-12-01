@@ -1001,4 +1001,4 @@ Potential areas for further development include:
 
 ## License
 
-Add the project's chosen license here before publishing the repository publicly.
+This project is licensed under the [MIT License](LICENSE).
