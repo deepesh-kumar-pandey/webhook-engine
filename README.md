@@ -8,9 +8,6 @@ Webhook Engine accepts webhook requests, persists them as jobs, and delivers the
 
 The project was benchmarked before and after optimizing the webhook ingestion path. The primary optimization removed an unnecessary database read for new webhook requests by relying on SQLite's unique constraint to detect duplicate idempotency keys.
 
-<details>
-</details>
-
 | Metric | Before | After | Improvement |
 |---|---:|---:|---:|
 | Webhook ingestion throughput | 9,668 jobs/s | **14,559 jobs/s** | **+50.6%** |
