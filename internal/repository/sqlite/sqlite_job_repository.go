@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	databasepkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/database"
@@ -13,8 +15,41 @@ import (
 
 const leaseDuration = 30 * time.Second
 
+const claimQuery = `
+	UPDATE jobs
+	SET
+		status = ?,
+		locked_until = ?,
+		updated_at = ?
+	WHERE id IN (
+		SELECT id
+		FROM jobs
+		WHERE
+			(status = ? AND next_attempt_at <= ?)
+			OR
+			(status = ? AND locked_until <= ?)
+		ORDER BY next_attempt_at, created_at
+		LIMIT ?
+	)
+	RETURNING
+		id,
+		target_url,
+		payload,
+		idempotency_key,
+		status,
+		attempts,
+		max_attempts,
+		next_attempt_at,
+		locked_until,
+		last_error,
+		created_at,
+		updated_at
+`
+
 type JobRepository struct {
-	db *databasepkg.SQLite
+	db        *databasepkg.SQLite
+	claimStmt atomic.Pointer[sql.Stmt]
+	claimMu   sync.Mutex
 }
 
 var _ repositorypkg.JobRepository = (*JobRepository)(nil)
@@ -281,9 +316,36 @@ func (r *JobRepository) List(
 	return jobs, nil
 }
 
+func (r *JobRepository) getClaimStatement(ctx context.Context) (*sql.Stmt, error) {
+	if stmt := r.claimStmt.Load(); stmt != nil {
+		return stmt, nil
+	}
+
+	r.claimMu.Lock()
+	defer r.claimMu.Unlock()
+
+	if stmt := r.claimStmt.Load(); stmt != nil {
+		return stmt, nil
+	}
+
+	stmt, err := r.db.WriteDB.PrepareContext(ctx, claimQuery)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare claim statement: %w", err)
+	}
+
+	r.claimStmt.Store(stmt)
+
+	return stmt, nil
+}
+
 func (r *JobRepository) Claim(ctx context.Context, limit int) ([]*jobpkg.Job, error) {
 	if limit <= 0 {
 		return []*jobpkg.Job{}, nil
+	}
+
+	stmt, err := r.getClaimStatement(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	now := time.Now()
@@ -292,36 +354,8 @@ func (r *JobRepository) Claim(ctx context.Context, limit int) ([]*jobpkg.Job, er
 	nowTimestamp := now.UnixMilli()
 	lockedUntilTimestamp := lockedUntilTime.UnixMilli()
 
-	rows, err := r.db.WriteDB.QueryContext(
+	rows, err := stmt.QueryContext(
 		ctx,
-		`UPDATE jobs
-		SET
-			status = ?,
-			locked_until = ?,
-			updated_at = ?
-		WHERE id IN (
-			SELECT id
-			FROM jobs
-			WHERE
-				(status = ? AND next_attempt_at <= ?)
-				OR
-				(status = ? AND locked_until <= ?)
-			ORDER BY next_attempt_at, created_at
-			LIMIT ?
-		)
-		RETURNING
-			id,
-			target_url,
-			payload,
-			idempotency_key,
-			status,
-			attempts,
-			max_attempts,
-			next_attempt_at,
-			locked_until,
-			last_error,
-			created_at,
-			updated_at`,
 		jobpkg.StatusProcessing,
 		lockedUntilTimestamp,
 		nowTimestamp,

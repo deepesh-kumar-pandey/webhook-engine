@@ -910,9 +910,18 @@ func TestClaimDatabaseErrors(t *testing.T) {
 		expectedError string
 	}{
 		{
+			name: "claim statement preparation error",
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectPrepare("UPDATE jobs").
+					WillReturnError(errors.New("statement preparation failure"))
+			},
+			expectedError: "failed to prepare claim statement",
+		},
+		{
 			name: "claim query error",
 			setupMock: func(mock sqlmock.Sqlmock) {
-				mock.ExpectQuery("UPDATE jobs").
+				mock.ExpectPrepare("UPDATE jobs").
+					ExpectQuery().
 					WillReturnError(errors.New("database query failure"))
 			},
 			expectedError: "failed to claim jobs",
@@ -936,7 +945,8 @@ func TestClaimDatabaseErrors(t *testing.T) {
 						time.Now().UnixMilli(),
 					)
 
-				mock.ExpectQuery("UPDATE jobs").
+				mock.ExpectPrepare("UPDATE jobs").
+					ExpectQuery().
 					WillReturnRows(rows)
 			},
 			expectedError: "failed to scan claimed job",
@@ -961,7 +971,8 @@ func TestClaimDatabaseErrors(t *testing.T) {
 					).
 					RowError(0, errors.New("row iteration failure"))
 
-				mock.ExpectQuery("UPDATE jobs").
+				mock.ExpectPrepare("UPDATE jobs").
+					ExpectQuery().
 					WillReturnRows(rows)
 			},
 			expectedError: "failed to iterate claimed jobs",

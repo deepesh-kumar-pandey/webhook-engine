@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	jobpkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/job"
+	repositorypkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/repository"
 )
 
 type JobRepository interface {
@@ -74,25 +74,6 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	existingJob, err := h.repository.GetByIdempotencyKey(r.Context(), idempotencyKey)
-
-	if err == nil {
-		if existingJob == nil {
-			http.Error(w, "failed to check idempotency key", http.StatusInternalServerError)
-			return
-		}
-
-		writeJSON(w, http.StatusOK, CreateWebhookResponse{
-			JobID: existingJob.ID,
-		})
-		return
-	}
-
-	if !errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, "failed to check idempotency key", http.StatusInternalServerError)
-		return
-	}
-
 	now := time.Now()
 
 	newJob := &jobpkg.Job{
@@ -113,7 +94,30 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.repository.Create(r.Context(), newJob); err != nil {
+	err := h.repository.Create(r.Context(), newJob)
+
+	if errors.Is(err, repositorypkg.ErrDuplicateIdempotencyKey) {
+		existingJob, lookupErr := h.repository.GetByIdempotencyKey(
+			r.Context(),
+			idempotencyKey,
+		)
+		if lookupErr != nil {
+			http.Error(w, "failed to retrieve existing webhook job", http.StatusInternalServerError)
+			return
+		}
+
+		if existingJob == nil {
+			http.Error(w, "failed to retrieve existing webhook job", http.StatusInternalServerError)
+			return
+		}
+
+		writeJSON(w, http.StatusOK, CreateWebhookResponse{
+			JobID: existingJob.ID,
+		})
+		return
+	}
+
+	if err != nil {
 		http.Error(w, "failed to create webhook job", http.StatusInternalServerError)
 		return
 	}
