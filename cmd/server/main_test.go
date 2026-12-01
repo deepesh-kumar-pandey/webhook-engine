@@ -11,6 +11,7 @@ import (
 
 	apipkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/api"
 	jobpkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/job"
+	repositorypkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/repository"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,6 +24,10 @@ func (m *mockJobRepository) Create(
 	ctx context.Context,
 	job *jobpkg.Job,
 ) error {
+	if m.job != nil && m.job.IdempotencyKey == job.IdempotencyKey {
+		return repositorypkg.ErrDuplicateIdempotencyKey
+	}
+
 	m.job = job
 	return nil
 }

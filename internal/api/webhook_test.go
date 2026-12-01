@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"testing"
 
 	jobpkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/job"
+	repositorypkg "github.com/deepesh-kumar-pandey/webhook-engine/internal/repository"
 )
 
 type mockJobRepository struct {
@@ -43,9 +43,7 @@ func TestServeHTTP(t *testing.T) {
 			method:         http.MethodPost,
 			body:           `{"target_url":"https://example.com/webhook","payload":{"event":"test"}}`,
 			idempotencyKey: "key-123",
-			repository: &mockJobRepository{
-				lookupErr: sql.ErrNoRows,
-			},
+			repository:     &mockJobRepository{},
 			expectedStatus: http.StatusAccepted,
 		},
 		{
@@ -54,11 +52,33 @@ func TestServeHTTP(t *testing.T) {
 			body:           `{"target_url":"https://example.com/webhook","payload":{"event":"test"}}`,
 			idempotencyKey: "key-123",
 			repository: &mockJobRepository{
+				createErr: repositorypkg.ErrDuplicateIdempotencyKey,
 				existingJob: &jobpkg.Job{
 					ID: "existing-job-id",
 				},
 			},
 			expectedStatus: http.StatusOK,
+		},
+		{
+			name:           "duplicate lookup error",
+			method:         http.MethodPost,
+			body:           `{"target_url":"https://example.com/webhook","payload":{"event":"test"}}`,
+			idempotencyKey: "key-123",
+			repository: &mockJobRepository{
+				createErr: repositorypkg.ErrDuplicateIdempotencyKey,
+				lookupErr: errors.New("database error"),
+			},
+			expectedStatus: http.StatusInternalServerError,
+		},
+		{
+			name:           "duplicate lookup returns nil job",
+			method:         http.MethodPost,
+			body:           `{"target_url":"https://example.com/webhook","payload":{"event":"test"}}`,
+			idempotencyKey: "key-123",
+			repository: &mockJobRepository{
+				createErr: repositorypkg.ErrDuplicateIdempotencyKey,
+			},
+			expectedStatus: http.StatusInternalServerError,
 		},
 		{
 			name:           "unsupported method",
@@ -112,9 +132,7 @@ func TestServeHTTP(t *testing.T) {
 			method:         http.MethodPost,
 			body:           `{"target_url":"https://example.com/webhook","payload":null}`,
 			idempotencyKey: "key-123",
-			repository: &mockJobRepository{
-				lookupErr: sql.ErrNoRows,
-			},
+			repository:     &mockJobRepository{},
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
@@ -130,28 +148,8 @@ func TestServeHTTP(t *testing.T) {
 			method:         http.MethodPost,
 			body:           `{"target_url":"invalid-url","payload":{}}`,
 			idempotencyKey: "key-123",
-			repository: &mockJobRepository{
-				lookupErr: sql.ErrNoRows,
-			},
-			expectedStatus: http.StatusBadRequest,
-		},
-		{
-			name:           "repository returns nil job without error",
-			method:         http.MethodPost,
-			body:           `{"target_url":"https://example.com/webhook","payload":{}}`,
-			idempotencyKey: "key-123",
 			repository:     &mockJobRepository{},
-			expectedStatus: http.StatusInternalServerError,
-		},
-		{
-			name:           "repository lookup error",
-			method:         http.MethodPost,
-			body:           `{"target_url":"https://example.com/webhook","payload":{}}`,
-			idempotencyKey: "key-123",
-			repository: &mockJobRepository{
-				lookupErr: errors.New("database error"),
-			},
-			expectedStatus: http.StatusInternalServerError,
+			expectedStatus: http.StatusBadRequest,
 		},
 		{
 			name:           "repository creation error",
@@ -159,7 +157,6 @@ func TestServeHTTP(t *testing.T) {
 			body:           `{"target_url":"https://example.com/webhook","payload":{}}`,
 			idempotencyKey: "key-123",
 			repository: &mockJobRepository{
-				lookupErr: sql.ErrNoRows,
 				createErr: errors.New("database error"),
 			},
 			expectedStatus: http.StatusInternalServerError,
@@ -230,8 +227,8 @@ func TestServeHTTP(t *testing.T) {
 				}
 
 			case "duplicate idempotency key":
-				if testCase.repository.createdJob != nil {
-					t.Error("expected no new job to be created")
+				if testCase.repository.createdJob == nil {
+					t.Fatal("expected a creation attempt")
 				}
 
 				var response CreateWebhookResponse
@@ -241,11 +238,6 @@ func TestServeHTTP(t *testing.T) {
 
 				if response.JobID != "existing-job-id" {
 					t.Errorf("expected existing job ID, got %s", response.JobID)
-				}
-
-			case "repository lookup error", "repository creation error":
-				if testCase.repository.createdJob != nil && testCase.name == "repository lookup error" {
-					t.Error("expected no job to be created after lookup failure")
 				}
 			}
 		})
