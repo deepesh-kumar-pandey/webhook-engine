@@ -1,3 +1,4 @@
+
 # Go build outputs
 *.exe
 *.test
@@ -7,6 +8,10 @@
 # Coverage reports
 coverage.out
 coverage.html
+
+# Go profiling files
+*.prof
+*.pprof
 
 # Environment variables and secrets
 .env
