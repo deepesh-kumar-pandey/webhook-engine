@@ -72,20 +72,20 @@ Increasing concurrency did not improve throughput in this synthetic workload. Th
 
 ## Table of Contents
 
-1. [Overview](#overview)
-2. [Features](#features)
-3. [Architecture](#architecture)
-4. [Application Flow](#application-flow)
-5. [Project Structure](#project-structure)
-6. [Modules](#modules)
-7. [API Reference](#api-reference)
-8. [Database Design](#database-design)
-9. [Reliability and Fault Tolerance](#reliability-and-fault-tolerance)
-10. [Performance Optimizations](#performance-optimizations)
-11. [Testing](#testing)
-12. [Running Locally](#running-locally)
-13. [Design Decisions](#design-decisions)
-14. [Future Improvements](#future-improvements)
+1. [Overview](#1-overview)
+2. [Features](#2-features)
+3. [Architecture](#3-architecture)
+4. [Application Flow](#4-application-flow)
+5. [Project Structure](#5-project-structure)
+6. [Modules](#6-modules)
+7. [API Reference](#7-api-reference)
+8. [Database Design](#8-database-design)
+9. [Reliability and Fault Tolerance](#9-reliability-and-fault-tolerance)
+10. [Performance Optimizations](#10-performance-optimizations)
+11. [Testing](#11-testing)
+12. [Running Locally](#12-running-locally)
+13. [Design Decisions](#13-design-decisions)
+14. [Future Improvements](#14-future-improvements)
 
 ---
 

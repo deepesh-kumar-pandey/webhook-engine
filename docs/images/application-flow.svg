@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1000" viewBox="0 0 1400 1000" role="img" aria-labelledby="title description">
+  <title id="title">Webhook delivery lifecycle</title>
+  <desc id="description">A webhook request is validated and persisted in SQLite before acceptance. A background worker claims the job with a lease, delivers it to the external endpoint, and either marks it successful, schedules a retry with exponential backoff and jitter, or moves it to the dead-letter queue when attempts are exhausted.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#2563eb"/>
+    </marker>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #172033; }
+      .lane { stroke-width: 1.5; }
+      .lane-label { font-size: 15px; font-weight: 600; letter-spacing: 1.2px; fill: #475569; }
+      .node { fill: #ffffff; stroke: #cbd5e1; stroke-width: 2; }
+      .node-blue { fill: #eff6ff; stroke: #93c5fd; stroke-width: 2; }
+      .node-green { fill: #ecfdf5; stroke: #86efac; stroke-width: 2; }
+      .node-amber { fill: #fffbeb; stroke: #fcd34d; stroke-width: 2; }
+      .node-red { fill: #fff1f2; stroke: #fda4af; stroke-width: 2; }
+      .label { font-size: 18px; font-weight: 400; text-anchor: middle; }
+      .sub-label { font-size: 14px; font-weight: 400; text-anchor: middle; fill: #64748b; }
+      .edge { fill: none; stroke: #64748b; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#arrow); }
+      .edge-blue { fill: none; stroke: #2563eb; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#arrow-blue); }
+      .edge-dashed { stroke-dasharray: 7 7; }
+      .edge-label { font-size: 14px; font-weight: 400; fill: #475569; }
+    </style>
+  </defs>
+
+  <rect width="1400" height="1000" rx="28" fill="#f8fafc"/>
+  <text x="60" y="52" font-size="28" font-weight="600">Webhook delivery lifecycle</text>
+  <text x="60" y="78" font-size="15" fill="#64748b">Durable ingestion, lease-based processing, and reliable retry handling</text>
+
+  <rect class="lane" x="35" y="105" width="1330" height="235" rx="22" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text class="lane-label" x="65" y="135">01  INGESTION</text>
+
+  <rect class="node" x="70" y="175" width="170" height="76" rx="16"/>
+  <text class="label" x="155" y="221">Client</text>
+
+  <rect class="node" x="310" y="175" width="170" height="76" rx="16"/>
+  <text class="label" x="395" y="221">HTTP API</text>
+
+  <rect class="node" x="550" y="175" width="190" height="76" rx="16"/>
+  <text class="label" x="645" y="221">Validate request</text>
+
+  <rect class="node" x="810" y="175" width="170" height="76" rx="16"/>
+  <text class="label" x="895" y="221">Create job</text>
+
+  <rect class="node-blue" x="1050" y="175" width="230" height="76" rx="16"/>
+  <text class="label" x="1165" y="210">SQLite</text>
+  <text class="sub-label" x="1165" y="232">durable job storage</text>
+
+  <path class="edge" d="M240 213H305"/>
+  <path class="edge" d="M480 213H545"/>
+  <path class="edge" d="M740 213H805"/>
+  <path class="edge" d="M980 213H1045"/>
+
+  <path class="edge-blue edge-dashed" d="M1165 251V296H155V257"/>
+  <text class="edge-label" x="585" y="289" text-anchor="middle">202 Accepted after the job is persisted</text>
+
+  <rect class="lane" x="35" y="365" width="1330" height="275" rx="22" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text class="lane-label" x="65" y="397">02  BACKGROUND DELIVERY</text>
+
+  <path class="edge" d="M1165 251V435H165V460"/>
+
+  <rect class="node-blue" x="70" y="460" width="190" height="82" rx="16"/>
+  <text class="label" x="165" y="495">Background</text>
+  <text class="label" x="165" y="519">worker</text>
+
+  <rect class="node" x="330" y="460" width="210" height="82" rx="16"/>
+  <text class="label" x="435" y="495">Claim job</text>
+  <text class="sub-label" x="435" y="519">with a time-limited lease</text>
+
+  <rect class="node" x="610" y="460" width="190" height="82" rx="16"/>
+  <text class="label" x="705" y="507">HTTP delivery</text>
+
+  <rect class="node" x="870" y="460" width="210" height="82" rx="16"/>
+  <text class="label" x="975" y="495">External</text>
+  <text class="label" x="975" y="519">endpoint</text>
+
+  <path class="edge" d="M260 501H325"/>
+  <path class="edge" d="M540 501H605"/>
+  <path class="edge" d="M800 501H865"/>
+  <path class="edge" d="M1080 501H1127"/>
+
+  <polygon points="1220,445 1310,501 1220,557 1130,501" fill="#ffffff" stroke="#94a3b8" stroke-width="2"/>
+  <text class="label" x="1220" y="507">Success?</text>
+
+  <rect class="lane" x="35" y="665" width="1330" height="295" rx="22" fill="#ffffff" stroke="#e2e8f0"/>
+  <text class="lane-label" x="65" y="697">03  OUTCOME</text>
+
+  <path class="edge" d="M1220 557V730"/>
+  <text class="edge-label" x="1233" y="625">Yes</text>
+  <rect class="node-green" x="1100" y="730" width="220" height="76" rx="16"/>
+  <text class="label" x="1210" y="776">Mark succeeded</text>
+
+  <path class="edge" d="M1130 501H1100V630H775V675"/>
+  <text class="edge-label" x="1080" y="620">No</text>
+
+  <polygon points="775,675 875,735 775,795 675,735" fill="#ffffff" stroke="#94a3b8" stroke-width="2"/>
+  <text class="label" x="775" y="730">Attempts</text>
+  <text class="label" x="775" y="752">remaining?</text>
+
+  <path class="edge" d="M675 735H505V815"/>
+  <text class="edge-label" x="585" y="724">Yes</text>
+  <rect class="node-amber" x="350" y="815" width="310" height="82" rx="16"/>
+  <text class="label" x="505" y="850">Exponential backoff</text>
+  <text class="sub-label" x="505" y="875">+ jitter, retry when due</text>
+
+  <path class="edge" d="M875 735H1005V815"/>
+  <text class="edge-label" x="930" y="724">No</text>
+  <rect class="node-red" x="900" y="815" width="230" height="82" rx="16"/>
+  <text class="label" x="1015" y="850">Dead-letter queue</text>
+  <text class="sub-label" x="1015" y="875">attempts exhausted</text>
+
+  <path class="edge-blue edge-dashed" d="M350 856H165V547"/>
+  <text class="edge-label" x="240" y="846" text-anchor="middle">scheduled retry</text>
+</svg>
