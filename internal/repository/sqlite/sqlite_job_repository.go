@@ -16,20 +16,41 @@ import (
 const leaseDuration = 30 * time.Second
 
 const claimQuery = `
+	WITH pending_candidates AS (
+		SELECT id, next_attempt_at, created_at
+		FROM jobs
+		WHERE status = ? AND next_attempt_at <= ?
+		ORDER BY next_attempt_at, created_at, id
+		LIMIT ?
+	),
+	expired_candidates AS (
+		SELECT id, next_attempt_at, created_at
+		FROM jobs
+		WHERE status = ? AND locked_until <= ?
+		ORDER BY next_attempt_at, created_at, id
+		LIMIT ?
+	),
+	claim_candidates AS (
+		SELECT id
+		FROM (
+			SELECT id, next_attempt_at, created_at
+			FROM pending_candidates
+
+			UNION ALL
+
+			SELECT id, next_attempt_at, created_at
+			FROM expired_candidates
+		)
+		ORDER BY next_attempt_at, created_at, id
+		LIMIT ?
+	)
 	UPDATE jobs
 	SET
 		status = ?,
 		locked_until = ?,
 		updated_at = ?
 	WHERE id IN (
-		SELECT id
-		FROM jobs
-		WHERE
-			(status = ? AND next_attempt_at <= ?)
-			OR
-			(status = ? AND locked_until <= ?)
-		ORDER BY next_attempt_at, created_at
-		LIMIT ?
+		SELECT id FROM claim_candidates
 	)
 	RETURNING
 		id,
@@ -356,14 +377,16 @@ func (r *JobRepository) Claim(ctx context.Context, limit int) ([]*jobpkg.Job, er
 
 	rows, err := stmt.QueryContext(
 		ctx,
-		jobpkg.StatusProcessing,
-		lockedUntilTimestamp,
-		nowTimestamp,
 		jobpkg.StatusPending,
 		nowTimestamp,
+		limit,
 		jobpkg.StatusProcessing,
 		nowTimestamp,
 		limit,
+		limit,
+		jobpkg.StatusProcessing,
+		lockedUntilTimestamp,
+		nowTimestamp,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to claim jobs: %w", err)

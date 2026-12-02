@@ -476,28 +476,19 @@ func TestClaim(t *testing.T) {
 	repo := NewJobRepository(db)
 	now := time.Now().Truncate(time.Millisecond)
 
+	// All eligible jobs have identical scheduling and creation timestamps.
+	// Jobs are deliberately inserted out of ID order to verify deterministic
+	// selection using the ID tie-breaker in the Claim query.
 	testJobs := []*jobpkg.Job{
 		{
-			ID:             "job-1",
+			ID:             "job-5",
 			TargetURL:      "https://example.com/webhook",
 			Payload:        []byte(`{"event":"payment.created"}`),
-			IdempotencyKey: "key-1",
+			IdempotencyKey: "key-5",
 			Status:         jobpkg.StatusPending,
 			Attempts:       0,
 			MaxAttempts:    5,
-			NextAttemptAt:  now.Add(-time.Minute),
-			CreatedAt:      now,
-			UpdatedAt:      now,
-		},
-		{
-			ID:             "job-2",
-			TargetURL:      "https://example.com/webhook",
-			Payload:        []byte(`{"event":"payment.failed"}`),
-			IdempotencyKey: "key-2",
-			Status:         jobpkg.StatusPending,
-			Attempts:       0,
-			MaxAttempts:    5,
-			NextAttemptAt:  now.Add(time.Hour),
+			NextAttemptAt:  now,
 			CreatedAt:      now,
 			UpdatedAt:      now,
 		},
@@ -510,6 +501,30 @@ func TestClaim(t *testing.T) {
 			Attempts:       1,
 			MaxAttempts:    5,
 			NextAttemptAt:  now,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		},
+		{
+			ID:             "job-1",
+			TargetURL:      "https://example.com/webhook",
+			Payload:        []byte(`{"event":"payment.created"}`),
+			IdempotencyKey: "key-1",
+			Status:         jobpkg.StatusPending,
+			Attempts:       0,
+			MaxAttempts:    5,
+			NextAttemptAt:  now,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		},
+		{
+			ID:             "job-2",
+			TargetURL:      "https://example.com/webhook",
+			Payload:        []byte(`{"event":"payment.failed"}`),
+			IdempotencyKey: "key-2",
+			Status:         jobpkg.StatusPending,
+			Attempts:       0,
+			MaxAttempts:    5,
+			NextAttemptAt:  now.Add(time.Hour),
 			CreatedAt:      now,
 			UpdatedAt:      now,
 		},
@@ -533,6 +548,7 @@ func TestClaim(t *testing.T) {
 		}
 	}
 
+	// job-3 has an expired lease and should be eligible for reclamation.
 	_, err = db.WriteDB.ExecContext(ctx, `
 		UPDATE jobs
 		SET status = ?, locked_until = ?
@@ -542,14 +558,28 @@ func TestClaim(t *testing.T) {
 		t.Fatalf("failed to set expired lease: %v", err)
 	}
 
+	// job-4 has an active lease and must not be claimed.
+	activeLease := now.Add(time.Minute)
+
 	_, err = db.WriteDB.ExecContext(ctx, `
 		UPDATE jobs
 		SET status = ?, locked_until = ?
 		WHERE id = ?
-	`, jobpkg.StatusProcessing, now.Add(time.Minute).UnixMilli(), "job-4")
+	`, jobpkg.StatusProcessing, activeLease.UnixMilli(), "job-4")
 	if err != nil {
 		t.Fatalf("failed to set active lease: %v", err)
 	}
+
+	// Section 1: Claim a batch with more eligible jobs than the limit.
+	//
+	// Eligible jobs:
+	//   job-1: due pending
+	//   job-3: expired processing lease
+	//   job-5: due pending
+	//
+	// All three have identical next_attempt_at and created_at timestamps.
+	// The ID tie-breaker must select job-1 and job-3. UPDATE ... RETURNING
+	// does not guarantee row order, so validate the selected IDs as a set.
 
 	claimedJobs, err := repo.Claim(ctx, 2)
 	if err != nil {
@@ -560,56 +590,147 @@ func TestClaim(t *testing.T) {
 		t.Fatalf("expected 2 claimed jobs, got %d", len(claimedJobs))
 	}
 
-	claimedJobIDs := make(map[string]bool)
+	expectedFirstBatch := map[string]bool{
+		"job-1": true,
+		"job-3": true,
+	}
+	claimedIDs := make(map[string]bool, len(claimedJobs))
 
 	for _, claimedJob := range claimedJobs {
-		claimedJobIDs[claimedJob.ID] = true
+		if !expectedFirstBatch[claimedJob.ID] {
+			t.Errorf("unexpected job in first batch: %q", claimedJob.ID)
+		}
+		if claimedIDs[claimedJob.ID] {
+			t.Errorf("duplicate job returned: %q", claimedJob.ID)
+		}
+		claimedIDs[claimedJob.ID] = true
 
 		if claimedJob.Status != jobpkg.StatusProcessing {
-			t.Errorf("expected status %q, got %q for job %q",
-				jobpkg.StatusProcessing, claimedJob.Status, claimedJob.ID)
+			t.Errorf(
+				"expected status %q, got %q for job %q",
+				jobpkg.StatusProcessing,
+				claimedJob.Status,
+				claimedJob.ID,
+			)
 		}
 
 		if claimedJob.LockedUntil == nil {
 			t.Errorf("expected LockedUntil to be set for job %q", claimedJob.ID)
 			continue
 		}
-
 		if time.Until(*claimedJob.LockedUntil) <= 0 {
 			t.Errorf("expected future lease for job %q", claimedJob.ID)
 		}
 	}
 
-	if !claimedJobIDs["job-1"] {
-		t.Error("expected due pending job-1 to be claimed")
+	for expectedID := range expectedFirstBatch {
+		if !claimedIDs[expectedID] {
+			t.Errorf("expected job %q to be claimed in the first batch", expectedID)
+		}
 	}
 
-	if !claimedJobIDs["job-3"] {
-		t.Error("expected expired processing job-3 to be reclaimed")
+	// Section 2: Claim the remaining eligible job.
+	// There is one eligible job remaining, although the requested batch size is 2.
+
+	claimedJobs, err = repo.Claim(ctx, 2)
+	if err != nil {
+		t.Fatalf("failed to claim remaining job: %v", err)
+	}
+	if len(claimedJobs) != 1 {
+		t.Fatalf("expected 1 remaining job, got %d", len(claimedJobs))
+	}
+	if claimedJobs[0].ID != "job-5" {
+		t.Errorf("expected remaining job-5, got %q", claimedJobs[0].ID)
+	}
+	if claimedJobs[0].Status != jobpkg.StatusProcessing {
+		t.Errorf(
+			"expected status %q, got %q",
+			jobpkg.StatusProcessing,
+			claimedJobs[0].Status,
+		)
+	}
+	if claimedJobs[0].LockedUntil == nil {
+		t.Error("expected LockedUntil to be set for job-5")
+	} else if time.Until(*claimedJobs[0].LockedUntil) <= 0 {
+		t.Error("expected future lease for job-5")
 	}
 
-	if claimedJobIDs["job-2"] {
-		t.Error("future pending job-2 should not be claimed")
+	// Section 3: Verify that ineligible jobs were not modified.
+	// job-2 remains pending because it is scheduled for the future.
+	// job-4 remains processing because its lease is still active.
+
+	ineligibleJobs := []struct {
+		id             string
+		expectedStatus jobpkg.Status
+		expectedLease  *time.Time
+	}{
+		{
+			id:             "job-2",
+			expectedStatus: jobpkg.StatusPending,
+		},
+		{
+			id:             "job-4",
+			expectedStatus: jobpkg.StatusProcessing,
+			expectedLease:  &activeLease,
+		},
 	}
 
-	if claimedJobIDs["job-4"] {
-		t.Error("active processing job-4 should not be claimed")
+	for _, testCase := range ineligibleJobs {
+		t.Run("ineligible_"+testCase.id, func(t *testing.T) {
+			got, err := repo.GetByID(ctx, testCase.id)
+			if err != nil {
+				t.Fatalf("failed to retrieve %s: %v", testCase.id, err)
+			}
+			if got.Status != testCase.expectedStatus {
+				t.Errorf(
+					"expected status %q for %s, got %q",
+					testCase.expectedStatus,
+					testCase.id,
+					got.Status,
+				)
+			}
+
+			if testCase.expectedLease == nil {
+				if got.LockedUntil != nil {
+					t.Errorf(
+						"expected no lease for %s, got %v",
+						testCase.id,
+						*got.LockedUntil,
+					)
+				}
+			} else {
+				if got.LockedUntil == nil {
+					t.Fatalf("expected active lease for %s", testCase.id)
+				}
+				if !got.LockedUntil.Equal(*testCase.expectedLease) {
+					t.Errorf(
+						"expected lease %v for %s, got %v",
+						*testCase.expectedLease,
+						testCase.id,
+						*got.LockedUntil,
+					)
+				}
+			}
+		})
 	}
 
+	// Section 4: No eligible jobs should remain after the previous claims.
 	claimedJobs, err = repo.Claim(ctx, 2)
 	if err != nil {
 		t.Fatalf("failed to claim jobs again: %v", err)
 	}
-
 	if len(claimedJobs) != 0 {
-		t.Errorf("expected 0 jobs on second claim, got %d", len(claimedJobs))
+		t.Errorf(
+			"expected 0 jobs after all eligible jobs were claimed, got %d",
+			len(claimedJobs),
+		)
 	}
 
+	// Section 5: A zero limit must return no jobs.
 	claimedJobs, err = repo.Claim(ctx, 0)
 	if err != nil {
 		t.Fatalf("unexpected error for zero limit: %v", err)
 	}
-
 	if len(claimedJobs) != 0 {
 		t.Errorf("expected 0 jobs for zero limit, got %d", len(claimedJobs))
 	}
@@ -904,6 +1025,8 @@ func TestClaimDatabaseErrors(t *testing.T) {
 		"updated_at",
 	}
 
+	claimStatement := "(?s)WITH.*UPDATE jobs"
+
 	testCases := []struct {
 		name          string
 		setupMock     func(sqlmock.Sqlmock)
@@ -912,7 +1035,7 @@ func TestClaimDatabaseErrors(t *testing.T) {
 		{
 			name: "claim statement preparation error",
 			setupMock: func(mock sqlmock.Sqlmock) {
-				mock.ExpectPrepare("UPDATE jobs").
+				mock.ExpectPrepare(claimStatement).
 					WillReturnError(errors.New("statement preparation failure"))
 			},
 			expectedError: "failed to prepare claim statement",
@@ -920,7 +1043,7 @@ func TestClaimDatabaseErrors(t *testing.T) {
 		{
 			name: "claim query error",
 			setupMock: func(mock sqlmock.Sqlmock) {
-				mock.ExpectPrepare("UPDATE jobs").
+				mock.ExpectPrepare(claimStatement).
 					ExpectQuery().
 					WillReturnError(errors.New("database query failure"))
 			},
@@ -945,7 +1068,7 @@ func TestClaimDatabaseErrors(t *testing.T) {
 						time.Now().UnixMilli(),
 					)
 
-				mock.ExpectPrepare("UPDATE jobs").
+				mock.ExpectPrepare(claimStatement).
 					ExpectQuery().
 					WillReturnRows(rows)
 			},
@@ -971,7 +1094,7 @@ func TestClaimDatabaseErrors(t *testing.T) {
 					).
 					RowError(0, errors.New("row iteration failure"))
 
-				mock.ExpectPrepare("UPDATE jobs").
+				mock.ExpectPrepare(claimStatement).
 					ExpectQuery().
 					WillReturnRows(rows)
 			},
@@ -1015,7 +1138,6 @@ func TestClaimDatabaseErrors(t *testing.T) {
 		})
 	}
 }
-
 func TestList(t *testing.T) {
 	ctx := context.Background()
 
