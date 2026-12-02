@@ -50,12 +50,11 @@ Worker concurrency was benchmarked with 2, 4, and 8 workers.
 | 4 | 4,651 jobs/s | 3,225 ms |
 | 8 | 4,607 jobs/s | 3,256 ms |
 
-Increasing concurrency did not improve throughput in this synthetic workload. The existing two-worker configuration was retained rather than introducing an unsupported performance change.
+In this historical synthetic workload, increasing concurrency did not improve throughput, so the existing two-worker configuration was retained. A separate later run found that four workers performed best for that run; this does not establish a universally optimal worker count or invalidate the historical result above.
 
 <text>Benchmark methodology:</text>
 
-- Three post-optimization runs were used for the reported averages.
-- Benchmarks used Go's `-benchtime=1x` for controlled single-iteration measurements.
+- The historical post-optimization averages above used three runs; those historical benchmarks used Go's `-benchtime=1x` for controlled single-iteration measurements. These notes do not apply to every newer benchmark below.
 - Results are local measurements, not production capacity guarantees or statistically conclusive estimates.
 - Hardware: AMD Ryzen 5 5600H, Linux, amd64.
 - The delivery benchmark showed approximately unchanged delivery throughput; the measured improvement was primarily in ingestion and end-to-end throughput.
@@ -303,7 +302,6 @@ The HTTP server uses a bounded shutdown timeout of 10 seconds. The worker observ
 .
 ├── cmd
 │   └── server
-│       ├── coverage.out
 │       ├── health.go
 │       ├── health_test.go
 │       ├── main_config.go
@@ -313,17 +311,11 @@ The HTTP server uses a bounded shutdown timeout of 10 seconds. The worker observ
 │       ├── main_run_test.go
 │       ├── main_test.go
 │       ├── ready.go
-│       ├── ready_test.go
-│       ├── webhook.db
-│       ├── webhook.db-shm
-│       └── webhook.db-wal
-├── coverage.out
-├── database-coverage.out
+│       └── ready_test.go
 ├── go.mod
 ├── go.sum
 ├── internal
 │   ├── api
-│   │   ├── coverage.out
 │   │   ├── job_handler.go
 │   │   ├── job_handler_test.go
 │   │   ├── job_list_handler.go
@@ -334,7 +326,6 @@ The HTTP server uses a bounded shutdown timeout of 10 seconds. The worker observ
 │   │   └── webhook_test.go
 │   ├── database
 │   │   ├── config.go
-│   │   ├── coverage.out
 │   │   ├── migration.go
 │   │   ├── migration_test.go
 │   │   ├── sqlite.go
@@ -343,33 +334,34 @@ The HTTP server uses a bounded shutdown timeout of 10 seconds. The worker observ
 │   ├── delivery
 │   │   ├── benchmark_50k_test.go
 │   │   ├── benchmark_burst_test.go
+│   │   ├── benchmark_claim_candidate_test.go
+│   │   ├── benchmark_claim_distribution_test.go
+│   │   ├── benchmark_claim_e2e_test.go
+│   │   ├── benchmark_claim_full_test.go
+│   │   ├── benchmark_claim_index_test.go
+│   │   ├── benchmark_claim_index_write_test.go
+│   │   ├── benchmark_claim_order_test.go
+│   │   ├── benchmark_claim_profile_test.go
 │   │   ├── benchmark_claim_test.go
 │   │   ├── benchmark_helpers_test.go
 │   │   ├── benchmark_scaling_test.go
 │   │   ├── benchmark_test.go
-│   │   ├── coverage.out
-│   │   ├── cpu_after.prof
-│   │   ├── cpu.prof
+│   │   ├── claim_concurrency_test.go
+│   │   ├── claim_query_plan_test.go
 │   │   ├── delivery.go
-│   │   ├── delivery.test
 │   │   ├── delivery_test.go
-│   │   ├── mem_after.prof
-│   │   ├── mem.prof
+│   │   ├── sqlite_runtime_test.go
 │   │   ├── ssrf.go
 │   │   └── ssrf_test.go
 │   ├── job
-│   │   ├── coverage.out
 │   │   ├── job.go
 │   │   └── job_test.go
 │   ├── repository
-│   │   ├── coverage.out
 │   │   ├── job_repository.go
 │   │   └── sqlite
-│   │       ├── coverage.out
 │   │       ├── sqlite_job_repository.go
 │   │       └── sqlite_job_repository_test.go
 │   └── worker
-│       ├── coverage.out
 │       ├── retry.go
 │       ├── retry_test.go
 │       ├── worker.go
@@ -852,7 +844,192 @@ The project includes separate benchmarks for:
 
 This makes it possible to measure individual workload characteristics rather than relying only on assumptions.
 
+### 10.6 Bounded CTE claim optimization
+
+**Original problem**
+
+The original claim selection combined due pending jobs and expired processing leases in one `WHERE` clause with an `OR`. As expired leases grew, SQLite could examine and sort more candidates than were needed for a claim batch.
+
+**Production query**
+
+The current repository claim statement uses this bounded strategy:
+
+1. Select due pending candidates in priority order, limited to the claim size.
+2. Select expired-lease candidates independently, also limited to the claim size.
+3. Combine those candidate sets with `UNION ALL`.
+4. Globally order the combined candidates by `next_attempt_at`, `created_at`, and `id`.
+5. Apply the final claim limit.
+6. Update the selected jobs to `processing` with a lease.
+7. Return the updated job records with `RETURNING`.
+
+The query binds parameters in this order: pending status, current time, pending limit, processing status, current time, expired-lease limit, global limit, new status, lease expiration, and update time. The repository prepares the statement once and caches it for subsequent claims. The `RETURNING` columns are scanned into the claimed job values.
+
+The per-branch limits preserve the global top-N: a candidate ranked below the first N entries in its own branch cannot appear in the global first N. A job cannot be both `pending` and `processing`, as enforced by the status constraint, so `UNION ALL` cannot duplicate an ID across branches. The final ordering keeps selection priority deterministic, including the ID tie-breaker.
+
+#### Candidate selection benchmark
+
+These are isolated candidate-selection measurements, not end-to-end application speedups. The two runs reported:
+
+| Implementation | Run 1 | Run 2 |
+|---|---:|---:|
+| Original OR | 5,780,741 ns/op | 5,465,017 ns/op |
+| Bounded CTE | 110,316 ns/op | 110,945 ns/op |
+| Speedup | 52.4× | 49.3× |
+
+The original OR used 2,004 B/op; the bounded CTE used approximately 2,084 B/op. Both used 92 allocs/op.
+
+#### Full claim operation benchmark
+
+This isolated benchmark includes updating and returning the claimed records; it is still not an application-wide speedup.
+
+| Implementation | Run 1 | Run 2 |
+|---|---:|---:|
+| Original OR | 7,087,145 ns/op | 7,281,144 ns/op |
+| Bounded CTE | 368,921 ns/op | 378,666 ns/op |
+| Speedup | 19.2× | 19.2× |
+
+The original OR used 12,162 B/op; the bounded CTE used approximately 12,256–12,257 B/op. Both used 671 allocs/op.
+
+### 10.7 Lease distribution experiment
+
+The following are single-run claim measurements at different proportions of expired processing leases:
+
+| Expired leases | Original OR | Bounded CTE | Speedup |
+|---:|---:|---:|---:|
+| 1% | 1,735,144 ns | 490,463 ns | 3.54× |
+| 10% | 2,922,212 ns | 374,997 ns | 7.79× |
+| 50% | 5,052,500 ns | 361,671 ns | 13.97× |
+| 90% | 5,220,254 ns | 351,295 ns | 14.86× |
+
+In this experiment, the original OR query slowed as the expired-lease proportion increased, while the bounded CTE remained comparatively stable. The measured difference grew with the expired-lease proportion. These are isolated, single-run measurements, not application-wide throughput results.
+
+### 10.8 SQLite index experiments
+
+The ordering index is experimental. The production migration creates `idx_jobs_pending` and `idx_jobs_expired_leases`; it does not create `idx_jobs_processing_order`. The current production claim SQL orders candidates but does not force or refer to the experimental index. Therefore, the ordering index should not be described as deployed.
+
+#### Index strategy benchmark
+
+| Strategy | Execution time |
+|---|---:|
+| Existing index | 2,155,936 ns/op |
+| Ordering index | 21,193 ns/op |
+
+The isolated difference is approximately 101.7×. The benchmark explicitly creates the ordering index for the experiment; this result alone does not establish that it should be adopted in production.
+
+#### Index write overhead
+
+| Operation | Without index | With index |
+|---|---:|---:|
+| Create pending | 31,956 ns | 31,560 ns |
+| Pending → Processing | 25,655 ns | 28,422 ns |
+| Processing → Succeeded | 22,624 ns | 25,635 ns |
+| Processing → Pending | 25,303 ns | 28,611 ns |
+
+Pending creation showed no meaningful slowdown in this experiment. Status transitions cost approximately 10.8–13.3% more with the index. Any read benefit must be weighed against write overhead; these isolated measurements are not proof that the index should be adopted.
+
+The historical index discussion above is retained separately. The available benchmark implementations do not establish that the historical and latest index measurements used identical queries or workloads, so their difference is not reconciled here.
+
+### 10.9 Claim ordering experiment
+
+| Strategy | Execution time |
+|---|---:|
+| With `ORDER BY` | 1,416,427 ns/op |
+| Without `ORDER BY` | 39,138 ns/op |
+
+Removing ordering was faster in this isolated selection experiment. Production must retain ordering by `next_attempt_at`, `created_at`, and `id` so jobs are claimed with deterministic priority. The experimental result is not a recommendation to remove production ordering.
+
+### 10.10 Worker scaling benchmark
+
+The latest run measured:
+
+| Metric | 2 workers | 4 workers | 8 workers |
+|---|---:|---:|---:|
+| Delivery throughput | 8,248 jobs/s | 8,498 jobs/s | 8,406 jobs/s |
+| Drain time | 1,819 ms | 1,765 ms | 1,784 ms |
+| End-to-end throughput | 5,247 jobs/s | 5,377 jobs/s | 5,342 jobs/s |
+| Ingestion throughput | 14,417 jobs/s | 14,643 jobs/s | 14,657 jobs/s |
+
+Four workers performed best for delivery and end-to-end throughput in this particular run. The differences are modest, and this result does not establish a universally optimal worker count. The historical worker-scaling results above remain unchanged.
+
+### 10.11 Webhook burst benchmark
+
+The historical baseline-versus-optimized burst results remain in the Performance Highlights section. This later benchmark is reported separately; the source uses a 15,000-job workload, four workers, and a batch size of 25.
+
+| Metric | Latest result |
+|---|---:|
+| Total execution time | 2,822,893,952 ns |
+| Delivery throughput | 8,441 jobs/s |
+| Drain time | 1,777 ms |
+| End-to-end throughput | 5,314 jobs/s |
+| Ingestion throughput | 14,343 jobs/s |
+| Ingestion time | 1,046 ms |
+| Memory allocated | 293,382,792 bytes |
+| Allocations | 2,923,374 |
+
+The historical and latest results are not presented as a direct before/after comparison: the source establishes the latest workload and measurement boundaries, but does not establish identical conditions for the original baseline.
+
+### 10.12 50K webhook workload
+
+This benchmark ingests and drains 50,000 webhook jobs using two workers and a batch size of 25.
+
+| Metric | Latest result |
+|---|---:|
+| Total execution time | 9,415,592,820 ns |
+| Delivery throughput | 8,426 jobs/s |
+| Drain time | 5.934 s |
+| End-to-end throughput | 5,310 jobs/s |
+| Ingestion throughput | 14,361 jobs/s |
+| Ingestion time | 3.482 s |
+| Memory allocated | 971,088,584 bytes |
+| Allocations | 9,729,373 |
+
+### 10.13 General claim benchmark
+
+This is the separate `BenchmarkClaim` workload, not the Original OR versus Bounded CTE comparison. Each timed operation claims a batch of 25 jobs from the seeded SQLite database.
+
+| Metric | Result |
+|---|---:|
+| Iterations | 312 |
+| Execution time | 3,563,794 ns/op |
+| Jobs per operation | 25 |
+| Approximate throughput | 7,015 jobs/s |
+| Memory | 15,249 B/op |
+| Allocations | 548 allocs/op |
+
 </details>
+
+### 10.14 End-to-end comparison and trade-offs
+
+The following three-run median values were supplied for runs labeled “Original OR” and “Bounded CTE”:
+
+| Metric | Run labeled Original OR | Run labeled Bounded CTE |
+|---|---:|---:|
+| Total execution time | 2,808.66 ms | 2,870.34 ms |
+| Delivery throughput | 8,412 jobs/s | 8,145 jobs/s |
+| End-to-end throughput | 5,341 jobs/s | 5,226 jobs/s |
+| Ingestion throughput | 14,627 jobs/s | 14,582 jobs/s |
+| Drain time | 1,783 ms | 1,842 ms |
+
+**Important validation caveat:** the benchmark source does not implement the comparison its labels imply. The “Original OR” case uses the repository created by `newBenchmarkEnvironment`, whose current `Claim` implementation is already the bounded CTE. The “Bounded CTE” case uses a separate bounded-CTE implementation and additionally creates the diagnostic ordering index. Therefore, these supplied medians cannot establish the end-to-end effect of replacing an OR query with the bounded CTE. If read only by their supplied labels, the figures show approximately 2.2% lower end-to-end throughput for the latter run, but that difference must not be attributed to the CTE. The supplied run notes say one of three runs favored Bounded CTE; the individual run results are not present in the repository to independently verify that statement.
+
+The isolated claim benchmarks show substantial improvements for their specific query and seeded database workloads. The complete synthetic workload results do not demonstrate a consistent application-wide improvement, and the isolated 19.2× and roughly 49× results must not be presented as application-wide speedups.
+
+### 10.15 Benchmark environment and methodology
+
+- **OS:** openSUSE Tumbleweed
+- **Architecture:** Linux amd64
+- **CPU:** AMD Ryzen 5 5600H
+- **RAM:** 16 GB
+
+Example command:
+
+```bash
+go test -run '^$' -bench '^BenchmarkName$' -benchmem -count=1
+```
+
+These are local measurements, not production performance guarantees. Most supplied measurements are single-run results; candidate selection and full claim operation have two independent runs, and the end-to-end figures are supplied as three-run medians. SQLite configuration and database state, workload size, CPU load, operating system, and benchmark implementation can affect results. Interpret the numbers as comparative benchmark evidence for the stated workloads, not as guaranteed production capacity.
+
+The repository contains benchmark implementations but not the raw output for these reported runs. The source can verify workload setup and measurement boundaries, but run-specific numeric results cannot be independently confirmed from the source alone.
 
 ---
 
