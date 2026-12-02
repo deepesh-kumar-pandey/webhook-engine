@@ -294,7 +294,9 @@ sequenceDiagram
     loop Worker loop: first poll immediately, then wait for ticker
         Worker->>Repo: Claim(ctx, 10)
         Repo->>SQLite: Atomic UPDATE with bounded candidate CTE
-        Note over SQLite: Select due pending and expired processing jobs separately;<br/>limit each branch, merge, order by next_attempt_at, created_at, id,<br/>then apply the final batch limit
+        Note over SQLite: Select due pending and expired processing jobs separately
+        Note over SQLite: Limit each branch, merge, and order by next_attempt_at, created_at, and id
+        Note over SQLite: Apply the final batch limit
         SQLite-->>Repo: Claimed rows via RETURNING (up to 10)
         Repo-->>Worker: Claimed jobs with processing leases
         alt Jobs were claimed
