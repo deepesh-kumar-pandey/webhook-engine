@@ -115,6 +115,14 @@ func BenchmarkClaim(b *testing.B) {
 		b.Fatalf("failed to commit seed transaction: %v", err)
 	}
 
+	// Increase SQLite page cache from 2 MB to 10 MB for this experiment.
+	if _, err := environment.db.WriteDB.ExecContext(
+		ctx,
+		"PRAGMA cache_size = -10000",
+	); err != nil {
+		b.Fatalf("failed to increase SQLite cache size: %v", err)
+	}
+
 	// Reset expired leases between iterations, outside the timed section.
 	resetStmt, err := environment.db.WriteDB.PrepareContext(
 		ctx,
