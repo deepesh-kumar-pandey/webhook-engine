@@ -225,69 +225,137 @@ flowchart TD
 
 ### 4.1 Application startup
 
-When the application starts:
+`main` creates a context that is cancelled on `SIGINT` or `SIGTERM`, then calls `run`. Startup proceeds in this order:
 
-1. Initialize the SQLite database.
-2. Configure database connection pools.
-3. Enable WAL mode and database pragmas.
-4. Apply pending database migrations.
-5. Initialize the job repository.
-6. Initialize the HTTP delivery component.
-7. Initialize the background worker.
-8. Register HTTP routes.
-9. Start the HTTP server.
-10. Start background job processing.
+1. Load the default configuration: database path `webhook.db`, server address `:8080`, five maximum delivery attempts, and a 10-second shutdown timeout.
+2. Open SQLite. The write pool is configured for one connection; the read pool is configured for four. SQLite is put in WAL mode, and both connection DSNs apply the configured busy timeout, `foreign_keys=ON`, and `synchronous=FULL`.
+3. Apply pending migrations using the write database.
+4. Construct the SQLite job repository, secure HTTP delivery client, worker, and API handlers.
+5. Register the webhook, job, health, and readiness routes on the HTTP server.
+6. Start the worker goroutine with a batch size of 10 and a one-second polling interval.
+7. Start the HTTP server on `:8080`.
 
-The server listens on port `8080` by default.
+The worker starts its first batch immediately; subsequent polling is paced by its ticker.
 
 ### 4.2 Webhook ingestion flow
 
 ```mermaid
 sequenceDiagram
-    participant C as Client
-    participant A as API Handler
-    participant R as Repository
-    participant D as SQLite
+    participant Client
+    participant API as Webhook API
+    participant Repo as Job Repository
+    participant SQLite
 
-    C->>A: POST /webhooks
-    A->>A: Validate request
-    A->>A: Validate Idempotency-Key
-    A->>R: Create job
-    R->>D: INSERT job
+    Client->>API: POST /webhooks (JSON, Idempotency-Key)
+    API->>API: Validate method, body, key, payload, and job fields
+    API->>API: Build pending job (attempts = 0)
+    API->>Repo: Create(job)
+    Repo->>SQLite: INSERT ... ON CONFLICT(idempotency_key) DO NOTHING
 
     alt New idempotency key
-        D-->>R: Insert successful
-        R-->>A: Success
-        A-->>C: 202 Accepted
+        SQLite-->>Repo: 1 row inserted
+        Repo-->>API: Create succeeds
+        API-->>Client: 202 Accepted {job_id}
     else Duplicate idempotency key
-        D-->>R: Duplicate key error
-        R-->>A: ErrDuplicateIdempotencyKey
-        A->>R: GetByIdempotencyKey
-        R->>D: SELECT existing job
-        D-->>R: Existing job
-        R-->>A: Existing job
-        A-->>C: 200 OK
+        SQLite-->>Repo: 0 rows inserted
+        Repo-->>API: ErrDuplicateIdempotencyKey
+        API->>Repo: GetByIdempotencyKey(key)
+        Repo->>SQLite: SELECT existing job
+        alt Existing job found
+            SQLite-->>Repo: Existing job
+            Repo-->>API: Existing job
+            API-->>Client: 200 OK {job_id}
+        else Lookup fails or returns no job
+            API-->>Client: 500 Internal Server Error
+        end
+    else Other database error
+        SQLite-->>Repo: Insert or database error
+        Repo-->>API: Create error
+        API-->>Client: 500 Internal Server Error
     end
 ```
 
-The API persists the job before acknowledging successful ingestion.
+The handler validates the JSON body (including rejecting unknown fields and extra JSON values), requires a non-empty `Idempotency-Key` and payload, and validates the target URL and job fields before writing. It attempts insertion directly; it does not look up the key before every insert. SQLite's unique constraint is the source of truth for duplicates, and the lookup occurs only after the repository reports a duplicate.
 
-- A new job receives HTTP `202 Accepted`.
-- A duplicate request returns HTTP `200 OK` with the existing job ID.
+- A new job is persisted before the API returns `202 Accepted` with its ID.
+- A duplicate key returns `200 OK` with the existing job ID if that record can be retrieved.
+- Invalid requests return `400 Bad Request`; a non-POST method returns `405 Method Not Allowed`. Insert failures and failed duplicate lookups return `500 Internal Server Error`.
 
 ### 4.3 Background processing flow
 
+```mermaid
+sequenceDiagram
+    participant Worker
+    participant Repo as Job Repository
+    participant SQLite
+    participant Delivery as HTTP Delivery
+    participant Endpoint as Webhook Endpoint
+
+    loop Worker loop: first poll immediately, then wait for ticker
+        Worker->>Repo: Claim(ctx, 10)
+        Repo->>SQLite: Atomic UPDATE with bounded candidate CTE
+        Note over SQLite: Select due pending and expired processing jobs separately;<br/>limit each branch, merge, order by next_attempt_at, created_at, id,<br/>then apply the final batch limit
+        SQLite-->>Repo: Claimed rows via RETURNING (up to 10)
+        Repo-->>Worker: Claimed jobs with processing leases
+        alt Jobs were claimed
+            loop Each claimed job (sequentially)
+                Worker->>Delivery: Deliver(job)
+                Delivery->>Endpoint: POST payload + Idempotency-Key
+                Endpoint-->>Delivery: HTTP response
+                Delivery-->>Worker: Success for 2xx; error otherwise
+                Worker->>Repo: Update(job outcome)
+                Repo->>SQLite: UPDATE job state and timestamps
+                SQLite-->>Repo: Update result
+                Repo-->>Worker: Update result
+            end
+        else No eligible jobs
+            Worker-->>Worker: No eligible jobs returned
+        end
+        Worker-->>Worker: Wait for next one-second ticker
+    end
+```
+
+The worker calls `Claim` immediately, then polls on a one-second ticker. The claim is a single SQLite update statement: each candidate branch is limited to the requested batch size, the combined candidates are ordered by `next_attempt_at`, `created_at`, and `id`, and the final limit is applied before the selected rows are updated to `processing`. Each claim assigns a 30-second `locked_until` lease and returns the claimed records with `RETURNING`. The worker processes the returned jobs sequentially.
+
+### 4.4 Delivery outcome and retry lifecycle
+
+The delivery component sends the job payload as an HTTP `POST`, with `Content-Type: application/json` and the job's `Idempotency-Key`. Any `2xx` response counts as successful delivery; a transport error or non-`2xx` response is treated as a delivery failure.
+
+Before delivery, the worker increments the attempt count. On success it sets the status to `succeeded`, clears the lease and last error, and persists the update. On failure it records the error and clears the lease:
+
+- If attempts remain, the worker sets the status to `pending` and schedules `next_attempt_at` using exponential backoff with jitter. The delay has a two-second base, its upper bound doubles per attempt up to five minutes, and the actual delay is randomized from zero up to that bound.
+- If the attempt count has reached `max_attempts` (five by default), the worker sets the status to `dead_letter` instead of scheduling another retry.
+
+Each outcome is persisted through the repository. If that update fails, processing of the current batch returns an error; the job can remain in `processing` until its lease expires.
+
+```mermaid
+flowchart TD
+    P["pending; next_attempt_at is due"] --> C["Claim: set processing and lease until now + 30s"]
+    C --> A["Worker increments attempts"]
+    A --> D["POST webhook"]
+    D -->|2xx| S["succeeded; clear lease and last error; persist"]
+    D -->|Transport error or non-2xx| F["Record error; clear lease"]
+    F -->|attempts < max_attempts| R["pending; schedule retry with capped exponential jitter"]
+    F -->|attempts >= max_attempts| DL["dead_letter; persist"]
+    C -. "Worker stops before outcome is saved" .-> L["processing until lease expires"]
+    L -->|"locked_until <= now"| C
+```
+
+The existing lifecycle illustration is also available here:
+
 ![Webhook delivery lifecycle: request validation, SQLite persistence, background delivery, retry scheduling, and dead-letter handling](docs/images/application-flow.svg)
 
-Workers claim jobs that are eligible for processing.
+### 4.5 Crash recovery and lease expiration
 
-A claimed job receives a processing lease. If a worker stops unexpectedly and the lease expires, the job can become eligible for claiming again.
+A claim assigns a 30-second processing lease so a job does not remain permanently unavailable if its worker stops. The claim query also considers `processing` jobs whose `locked_until` is at or before the current time. Once such a lease expires, a later claim can select the job, assign a new lease, and return it for processing again.
 
-### 4.4 Graceful shutdown
+This is crash recovery, not exactly-once delivery. If the external endpoint accepts a webhook but the worker stops before the successful outcome is saved, the expired lease can cause the job to be delivered again. The engine therefore provides at-least-once delivery; endpoint-side idempotency is needed to handle possible duplicates.
 
-The application coordinates server shutdown and background worker cancellation through contexts.
+### 4.6 Graceful shutdown
 
-The HTTP server uses a bounded shutdown timeout of 10 seconds. The worker observes cancellation and stops its processing loop.
+`main` listens for `SIGINT` and `SIGTERM` through a cancellation context. When that context is cancelled, `run` asks the HTTP server to shut down gracefully with the configured 10-second timeout. After the server stops, deferred cleanup cancels the worker context and waits for the worker goroutine to exit; the database is closed afterward.
+
+The worker loop observes cancellation and exits. Because delivery requests use the worker context, an in-flight request can also be cancelled during shutdown. If a job's outcome was not persisted before the worker exits, its processing lease allows it to become eligible for recovery after expiration.
 
 </details>
 
