@@ -18,6 +18,28 @@ The project was benchmarked before and after optimizing the webhook ingestion pa
 | Burst memory allocated | 317.3 MB | **293.8 MB** | **−7.4%** |
 | Burst allocations | 3.584M | **2.924M** | **−18.4%** |
 
+### Latest benchmark snapshot
+
+These are separate latest runs, not additional before/after measurements. See [Performance Optimizations](#10-performance-optimizations) for benchmark details and limitations.
+
+| Benchmark | Metric | Latest result |
+|---|---|---:|
+| Ingestion validation | Throughput | 14,346 jobs/s |
+| Ingestion validation | Execution time | 1.046 s |
+| Ingestion validation | Memory allocated | 138,890,760 bytes |
+| Ingestion validation | Allocations | 945,274 |
+| Webhook burst (15K jobs, 4 workers) | End-to-end throughput | 5,314 jobs/s |
+| Webhook burst (15K jobs, 4 workers) | Delivery throughput | 8,441 jobs/s |
+| Webhook burst (15K jobs, 4 workers) | Ingestion throughput | 14,343 jobs/s |
+| Webhook burst (15K jobs, 4 workers) | Memory / allocations | 293,382,792 bytes / 2,923,374 |
+| 50K webhook workload (2 workers) | End-to-end throughput | 5,310 jobs/s |
+| 50K webhook workload (2 workers) | Total execution time | 9.416 s |
+| Worker scaling (4 workers) | End-to-end throughput | 5,377 jobs/s |
+| Isolated claim candidate selection | Bounded CTE speedup | 49.3×–52.4× |
+| Isolated full claim operation | Bounded CTE speedup | 19.2× |
+
+Claim speedups are isolated database benchmark results, not application-wide speedups. The four-worker result was best in that particular scaling run and does not establish a universally optimal worker count.
+
 ### Worker scaling experiment
 
 Worker concurrency was benchmarked with 2, 4, and 8 workers.
