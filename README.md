@@ -804,6 +804,17 @@ The unique database constraint remains the source of truth for duplicate prevent
 
 The optimization improved ingestion throughput by approximately 50.6% in the standalone ingestion benchmark while reducing memory allocation and allocation count.
 
+The historical before/after results are retained above. A later validation run measured the optimized ingestion path as follows:
+
+| Metric | Latest result |
+|---|---:|
+| Execution time | 1,045,621,883 ns |
+| Throughput | 14,346 jobs/s |
+| Memory allocated | 138,890,760 bytes |
+| Allocations | 945,274 |
+
+This latest result is close to the historical optimized result (14,559 jobs/s, 138.90 MB, and 945,320 allocations). It validates similar performance; it is not evidence of a further improvement over that optimized implementation.
+
 ### 10.2 SQLite index experiment
 
 An additional partial index, `idx_jobs_processing_order`, was evaluated to improve job claiming.
