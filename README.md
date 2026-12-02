@@ -283,40 +283,6 @@ The handler validates the JSON body (including rejecting unknown fields and extr
 
 ### 4.3 Background processing flow
 
-```mermaid
-sequenceDiagram
-    participant Worker
-    participant Repo as Job Repository
-    participant SQLite
-    participant Delivery as HTTP Delivery
-    participant Endpoint as Webhook Endpoint
-
-    loop Worker loop: first poll immediately, then wait for ticker
-        Worker->>Repo: Claim(ctx, 10)
-        Repo->>SQLite: Atomic UPDATE with bounded candidate CTE
-        Note over SQLite: Select due pending and expired processing jobs separately
-        Note over SQLite: Limit each branch, merge, and order by next_attempt_at, created_at, and id
-        Note over SQLite: Apply the final batch limit
-        SQLite-->>Repo: Claimed rows via RETURNING (up to 10)
-        Repo-->>Worker: Claimed jobs with processing leases
-        alt Jobs were claimed
-            loop Each claimed job (sequentially)
-                Worker->>Delivery: Deliver(job)
-                Delivery->>Endpoint: POST payload + Idempotency-Key
-                Endpoint-->>Delivery: HTTP response
-                Delivery-->>Worker: Success for 2xx; error otherwise
-                Worker->>Repo: Update(job outcome)
-                Repo->>SQLite: UPDATE job state and timestamps
-                SQLite-->>Repo: Update result
-                Repo-->>Worker: Update result
-            end
-        else No eligible jobs
-            Worker-->>Worker: No eligible jobs returned
-        end
-        Worker-->>Worker: Wait for next one-second ticker
-    end
-```
-
 The worker calls `Claim` immediately, then polls on a one-second ticker. The claim is a single SQLite update statement: each candidate branch is limited to the requested batch size, the combined candidates are ordered by `next_attempt_at`, `created_at`, and `id`, and the final limit is applied before the selected rows are updated to `processing`. Each claim assigns a 30-second `locked_until` lease and returns the claimed records with `RETURNING`. The worker processes the returned jobs sequentially.
 
 ### 4.4 Delivery outcome and retry lifecycle
